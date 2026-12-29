@@ -69,7 +69,7 @@ module Facturear
 
     # Manda el PDF por mail, a entre 1 y 5 direcciones.
     def email(id, to, message: nil)
-      @client.json('POST', "/api/invoices/#{Fields.segment(id)}/email", body: { to: to, message: message }.compact)
+      @client.json('POST', "/api/invoices/#{Fields.segment(id)}/email", body: Fields.without_nil(to: to, message: message))
     end
 
     # Anula la factura entera con una nota de crédito. En producción no se puede deshacer.

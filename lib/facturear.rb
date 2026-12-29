@@ -30,7 +30,7 @@ module Facturear
     response = item[:responseBody].is_a?(Hash) ? item[:responseBody] : {}
     reason = response.values_at(:errorMessages, :error).find { |value| ![nil, '', []].include?(value) }
     entries = reason.is_a?(Array) ? reason : [reason].compact
-    entries.map { |entry| entry.is_a?(String) ? entry : JSON.generate(entry) }
+    entries.map { |entry| entry.is_a?(String) ? entry : entry.to_json }
   end
 
   # Verifica el header `Facturear-Signature` y devuelve el aviso.
@@ -41,16 +41,22 @@ module Facturear
     raise WebhookSignatureError, 'Falta el secreto de firma (whsec_...)' if secret.to_s.empty?
 
     pairs = signature.to_s.split(',').map { |part| part.strip.split('=', 2) }
-    timestamp = pairs.reverse.find { |key, value| key == 't' && value.to_s.match?(/\A[0-9]+\z/) }&.last
-    received = pairs.filter_map { |key, value| value.downcase if key == 'v1' && !value.to_s.empty? }
+    timestamp = pairs.reverse.find { |key, value| key == 't' && value =~ /\A[0-9]+\z/ }&.last
+    received = pairs.map { |key, value| value.to_s.downcase if key == 'v1' }.compact - ['']
     raise WebhookSignatureError, 'El header Facturear-Signature falta o está mal formado' if timestamp.nil? || received.empty?
 
     expected = OpenSSL::HMAC.hexdigest('SHA256', secret, "#{timestamp}.".b + raw_body.b)
-    raise WebhookSignatureError, 'La firma no coincide' if received.none? { |value| OpenSSL.secure_compare(value, expected) }
+    raise WebhookSignatureError, 'La firma no coincide' if received.none? { |value| same?(value, expected) }
     if tolerance.positive? && (now - timestamp.to_i).abs > tolerance
       raise WebhookSignatureError, 'La hora del aviso está fuera de la tolerancia'
     end
 
     JSON.parse(raw_body.dup.force_encoding(Encoding::UTF_8), symbolize_names: true)
   end
+
+  # Compara los resúmenes, así el tiempo no dice en qué carácter difieren. OpenSSL.secure_compare es de Ruby 3.
+  def same?(one, other)
+    OpenSSL::Digest::SHA256.digest(one) == OpenSSL::Digest::SHA256.digest(other)
+  end
+  private_class_method :same?
 end

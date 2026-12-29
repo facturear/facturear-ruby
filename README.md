@@ -11,10 +11,10 @@ SDK de [facture.ar](https://www.facture.ar) para Ruby. Emite facturas electróni
 
 ## Instalación
 
-Necesita Ruby 3.1 o más nuevo. Agregá esta línea al `Gemfile` y corré `bundle install`:
+Necesita Ruby 2.3 o más nuevo. Agregá esta línea al `Gemfile` y corré `bundle install`:
 
 ```ruby
-gem 'facturear', git: 'https://github.com/facturear/facturear-ruby', tag: 'v0.1.0'
+gem 'facturear', git: 'https://github.com/facturear/facturear-ruby', tag: 'v0.2.0'
 ```
 
 Creá una API key en [facture.ar/app/api-keys](https://www.facture.ar/app/api-keys) y guardala en `FACTUREAR_API_KEY`. La clave define el entorno: con `test_sk_` las facturas son de prueba, sin valor fiscal; con `prod_sk_` son comprobantes reales. Emitir en producción por API necesita un [plan pago](https://www.facture.ar/precios).

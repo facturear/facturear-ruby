@@ -17,9 +17,12 @@ module Facturear
     MAX_WAIT = 60
     NETWORK_ERRORS = [
       SystemCallError, SocketError, IOError, OpenSSL::SSL::SSLError, Zlib::Error,
-      Net::OpenTimeout, Net::ReadTimeout, Net::WriteTimeout, Net::HTTPBadResponse, Net::HTTPHeaderSyntaxError
+      Net::OpenTimeout, Net::ReadTimeout, Net::HTTPBadResponse, Net::HTTPHeaderSyntaxError,
+      *(Net::WriteTimeout if defined?(Net::WriteTimeout)) # Ruby 2.6
     ].freeze
-    private_constant :MAX_WAIT, :NETWORK_ERRORS
+    # Antes de Ruby 3, Net::HTTP da por buena una respuesta cortada: el largo se controla acá
+    CHECKS_LENGTH = !Net::HTTP.method_defined?(:ignore_eof=)
+    private_constant :MAX_WAIT, :NETWORK_ERRORS, :CHECKS_LENGTH
 
     attr_reader :invoices, :batches, :webhooks
 
@@ -30,7 +33,7 @@ module Facturear
       if @api_key.empty?
         raise Error, 'Falta la API key. Creala en https://www.facture.ar/app/api-keys y pasala en api_key o en FACTUREAR_API_KEY.'
       end
-      raise Error, 'La API key tiene espacios, saltos de línea u otros caracteres inválidos.' unless @api_key.match?(/\A[!-~]+\z/)
+      raise Error, 'La API key tiene espacios, saltos de línea u otros caracteres inválidos.' unless @api_key =~ /\A[!-~]+\z/
 
       @base_url = base_url.sub(%r{/+\z}, '')
       @timeout = timeout
@@ -47,14 +50,15 @@ module Facturear
 
     # Un pedido a la API, con reintentos. Sirve para operaciones que el SDK todavía no cubre.
     def request(method, path, query: {}, body: nil, idempotency_key: nil, accept: 'application/json')
+      method = method.to_s.upcase
       uri = URI(@base_url + path)
-      query = query.compact
+      query = query.reject { |_, value| value.nil? }
       uri.query = URI.encode_www_form(query) unless query.empty?
       payload = JSON.generate(plain(body)) unless body.nil?
       headers = { 'x-api-key' => @api_key, 'accept' => accept, 'user-agent' => "facturear-ruby/#{VERSION}" }
       headers['content-type'] = 'application/json' if payload
       if idempotency_key
-        unless idempotency_key.match?(/\A[ -~]{1,255}\z/)
+        unless idempotency_key =~ /\A[ -~]{1,255}\z/
           raise Error, 'La clave de idempotencia tiene que tener entre 1 y 255 caracteres, sin acentos.'
         end
 
@@ -63,7 +67,9 @@ module Facturear
       # Un POST sin clave podría repetir la operación: ese no se reintenta ante un corte o un 5xx
       repeatable = method != 'POST' || !idempotency_key.nil?
 
-      (0..).each do |attempt|
+      attempt = -1
+      loop do
+        attempt += 1
         last = attempt >= @max_retries
         begin
           response = perform(method, uri, headers, payload)
@@ -98,7 +104,10 @@ module Facturear
     def queue(method, path, body, idempotency_key)
       key = idempotency_key || SecureRandom.uuid
       response = request(method, path, body: body, idempotency_key: key)
-      decode(response, key).merge(idempotencyKey: key, replayed: response.headers['idempotent-replayed'] == 'true')
+      queued = decode(response, key)
+      raise not_json(response, key) unless queued.is_a?(Hash)
+
+      queued.merge(idempotencyKey: key, replayed: response.headers['idempotent-replayed'] == 'true')
     end
 
     private
@@ -107,9 +116,15 @@ module Facturear
     def perform(method, uri, headers, payload)
       http = Net::HTTP.new(uri.hostname, uri.port)
       http.use_ssl = uri.scheme == 'https'
-      http.open_timeout = http.read_timeout = http.write_timeout = @timeout
-      http.max_retries = 0 # de los reintentos se ocupa `request`
-      http.ignore_eof = false # una respuesta cortada es un corte, no una respuesta
+      http.open_timeout = http.read_timeout = @timeout
+      http.write_timeout = @timeout if http.respond_to?(:write_timeout=)
+      # De los reintentos se ocupa `request`. Antes de Ruby 2.5 no se puede apagar, pero nunca repite un POST ni un PATCH
+      http.max_retries = 0 if http.respond_to?(:max_retries=)
+      if CHECKS_LENGTH
+        headers = headers.merge('accept-encoding' => 'identity')
+      else
+        http.ignore_eof = false # una respuesta cortada es un corte, no una respuesta
+      end
       request = Net::HTTPGenericRequest.new(method, !payload.nil?, true, uri, headers)
       if payload
         request.body = payload
@@ -117,13 +132,16 @@ module Facturear
         request['content-length'] = '0'
       end
       response = http.request(request)
-      Response.new(response.code.to_i, response.each_header.to_h, response.body.to_s)
+      data = response.body.to_s
+      raise EOFError, 'La respuesta llegó cortada' if CHECKS_LENGTH && data.bytesize < response['content-length'].to_i
+
+      Response.new(response.code.to_i, response.each_header.to_h, data)
     end
 
     # BigDecimal y Rational saldrían como texto, y la API espera números.
     def plain(value)
       case value
-      when Hash then value.transform_values { |entry| plain(entry) }
+      when Hash then value.each_with_object({}) { |(name, entry), out| out[name] = plain(entry) }
       when Array then value.map { |entry| plain(entry) }
       when Integer, Float then value
       when Numeric then value == value.to_i ? value.to_i : value.to_f
@@ -132,9 +150,16 @@ module Facturear
     end
 
     def decode(response, idempotency_key = nil)
-      JSON.parse(response.data.dup.force_encoding(Encoding::UTF_8), symbolize_names: true)
+      body = JSON.parse(response.data.dup.force_encoding(Encoding::UTF_8), symbolize_names: true)
+      raise not_json(response, idempotency_key) unless body.is_a?(Hash) || body.is_a?(Array)
+
+      body
     rescue JSON::ParserError
-      raise ApiError.new(response.status, "http_#{response.status}", 'La API respondió algo que no es JSON', idempotency_key: idempotency_key)
+      raise not_json(response, idempotency_key)
+    end
+
+    def not_json(response, idempotency_key)
+      ApiError.new(response.status, "http_#{response.status}", 'La respuesta no es el JSON esperado', idempotency_key: idempotency_key)
     end
 
     def parse_problem(data)
@@ -159,7 +184,7 @@ module Facturear
 
     def without_nil(value)
       case value
-      when Hash then value.compact.transform_values { |entry| without_nil(entry) }
+      when Hash then value.each_with_object({}) { |(name, entry), out| out[name] = without_nil(entry) unless entry.nil? }
       when Array then value.map { |entry| without_nil(entry) }
       else value
       end

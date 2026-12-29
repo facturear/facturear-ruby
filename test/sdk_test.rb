@@ -181,7 +181,8 @@ class SdkTest < Minitest::Test
         end
         received << [request_line, headers, socket.read(headers['content-length'].to_i)]
         status, extra, body = answers[[received.length, answers.length].min - 1]
-        socket.write("HTTP/1.1 #{status} X\r\n#{extra}Content-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n#{body}")
+        extra += "Content-Length: #{body.bytesize}\r\n" unless extra.include?('Content-Length')
+        socket.write("HTTP/1.1 #{status} X\r\n#{extra}Connection: close\r\n\r\n#{body}")
         socket.close
       end
     end
@@ -232,8 +233,28 @@ class SdkTest < Minitest::Test
     assert_equal ['http_429', 1], attempts.call([429, '', '{}']) { |api| api.invoices.list }
     busy = [409, '', '{"code":"IDEMPOTENCY_KEY_IN_PROGRESS"}']
     assert_equal ['IDEMPOTENCY_KEY_IN_PROGRESS', 2], attempts.call(busy) { |api| api.invoices.create({ impTotal: 1 }) }
+    # Tampoco si el pedido se arma a mano en minúscula
+    assert_equal ['http_502', 1], attempts.call([502, '', '<html>']) { |api| api.request('post', '/api/x') }
     # Una redirección no se sigue: la API key no sale para otro servidor
     assert_equal ['http_302', 1], attempts.call([302, "Location: http://127.0.0.1:9/\r\n", '']) { |api| api.invoices.list }
+  end
+
+  def test_una_respuesta_cortada_es_un_corte
+    servidor([200, "Content-Length: 500\r\n", '{"status":"processing","batchId":"bat_1"}']) do |url, received|
+      error = assert_raises(Facturear::ConnectionError) do
+        stub(url, max_retries: 1).invoices.create({ impTotal: 1 }, idempotency_key: 'pedido-3')
+      end
+      assert_equal ['pedido-3', 2], [error.idempotency_key, received.length]
+    end
+  end
+
+  def test_una_respuesta_que_no_es_el_json_esperado_conserva_la_clave
+    ['<html>', '', '[]', '1'].each do |body|
+      servidor([200, '', body]) do |url, _|
+        error = assert_raises(Facturear::ApiError) { stub(url).invoices.create({ impTotal: 1 }, idempotency_key: 'pedido-4') }
+        assert_equal ['http_200', 'pedido-4'], [error.code, error.idempotency_key]
+      end
+    end
   end
 
   def test_un_error_al_esperar_conserva_la_clave
